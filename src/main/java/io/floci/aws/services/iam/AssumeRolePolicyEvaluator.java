@@ -313,6 +313,19 @@ public class AssumeRolePolicyEvaluator {
 
     private boolean allowsService(String trustPolicyDocument, String servicePrincipal, String sourceArn,
                                   String sourceAccount, Map<String, List<String>> roleTags) {
+        return allowsServiceAction(ASSUME_ROLE_ACTION, trustPolicyDocument, servicePrincipal,
+                IamConditionContextResolver.withResourceTags(IamConditionContextResolver.serviceCallContext(
+                        servicePrincipal, null, null, sourceArn, sourceAccount), roleTags));
+    }
+
+    /**
+     * Whether the trust policy lets {@code servicePrincipal} perform {@code action} on the role, its statements
+     * matched as {@link #allowsService(IamRole, String, String, String)} matches them and their conditions read
+     * against {@code context}, which the caller builds: a service that assumes a role for a workload, as IAM Roles
+     * Anywhere does, publishes keys of the workload's beside the service call's own.
+     */
+    boolean allowsServiceAction(String action, String trustPolicyDocument, String servicePrincipal,
+                                Map<String, List<String>> context) {
         if (trustPolicyDocument == null || trustPolicyDocument.isBlank()) {
             return false;
         }
@@ -328,20 +341,17 @@ public class AssumeRolePolicyEvaluator {
             return false;
         }
         String version = root.path("Version").asText(null);
-        Map<String, List<String>> context = IamConditionContextResolver.withResourceTags(
-                IamConditionContextResolver.serviceCallContext(servicePrincipal, null, null, sourceArn, sourceAccount),
-                roleTags);
         boolean allow = false;
         if (statements.isArray()) {
             for (JsonNode statement : statements) {
-                switch (evaluateServiceStatement(statement, servicePrincipal, context, version)) {
+                switch (evaluateServiceStatement(action, statement, servicePrincipal, context, version)) {
                     case DENY -> { return false; }
                     case ALLOW -> allow = true;
                     case NO_MATCH -> { }
                 }
             }
         } else if (statements.isObject()) {
-            return evaluateServiceStatement(statements, servicePrincipal, context, version) == Match.ALLOW;
+            return evaluateServiceStatement(action, statements, servicePrincipal, context, version) == Match.ALLOW;
         }
         return allow;
     }
@@ -376,9 +386,9 @@ public class AssumeRolePolicyEvaluator {
         return effectOf(stmt);
     }
 
-    private Match evaluateServiceStatement(JsonNode stmt, String servicePrincipal,
+    private Match evaluateServiceStatement(String action, JsonNode stmt, String servicePrincipal,
                                            Map<String, List<String>> context, String policyVersion) {
-        if (!actionApplies(stmt, ASSUME_ROLE_ACTION)
+        if (!actionApplies(stmt, action)
                 || !matchesServicePrincipal(stmt.get("Principal"), servicePrincipal)) {
             return Match.NO_MATCH;
         }

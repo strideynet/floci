@@ -3,10 +3,11 @@
 **Protocol:** REST JSON
 **Endpoint:** `http://localhost:4566/trustanchors` (SigV4 service `rolesanywhere`)
 
-Floci emulates the IAM Roles Anywhere control plane: trust anchors, profiles, certificate revocation
-lists (CRLs), subjects, the notification settings of a trust anchor, and tags. Every resource is
-persisted and isolated by account and region. The credential exchange itself (`CreateSession`, which a
-workload calls with its X.509 certificate through the `aws_signing_helper`) arrives in a later release.
+Floci emulates IAM Roles Anywhere: the control plane (trust anchors, profiles, certificate revocation
+lists (CRLs), subjects, the notification settings of a trust anchor, and tags) and the credential
+exchange, `CreateSession`, which a workload calls with its X.509 certificate through the
+`aws_signing_helper` to obtain the temporary credentials of a role. Every resource is persisted and
+isolated by account and region.
 
 ## Supported Actions
 
@@ -43,6 +44,7 @@ workload calls with its X.509 certificate through the `aws_signing_helper`) arri
 | `TagResource` | Adds or replaces tags on a trust anchor, a profile or a CRL. |
 | `UntagResource` | Removes tags from a trust anchor, a profile or a CRL. |
 | `ListTagsForResource` | Lists the tags of a trust anchor, a profile or a CRL. |
+| `CreateSession` | Exchanges an X.509 certificate, signing the request, for a role's temporary credentials. |
 <!-- floci:actions:end -->
 
 ## Behaviour
@@ -88,12 +90,71 @@ Every timestamp is ISO 8601, to the second, as the model declares.
   `previousAliasName`, and an empty `aliasName` clears it.
 - **Lists.** `pageSize` defaults to 50 and must be at least 1; `nextToken` is opaque and names the last
   item returned, so a page stays resumable when resources are added between requests.
-- **Subjects** are written only by the credential exchange, so in this release `ListSubjects` is empty
-  and `GetSubject` answers `ResourceNotFoundException`.
+- **Subjects** are written only by the credential exchange: each certificate subject DN that calls
+  `CreateSession` is one subject in the trust anchor's account and region, and every call that reaches the
+  certificate check adds a credential entry (serial number in decimal, issuer DN, PEM) and an
+  instance-property entry (the request's `instanceProperties`), both `failed: true` when the call was
+  refused. Each list keeps the latest 20 entries.
 - **Tags** use the body shape of the model (`POST /TagResource`, `POST /UntagResource`,
   `GET /ListTagsForResource?resourceArn=`) with a list of `{key, value}` pairs. Trust anchors, profiles
   and CRLs are taggable; a subject is not. The tags are what an `aws:ResourceTag/<key>` condition reads
   under IAM enforcement.
+
+## Vending credentials
+
+`CreateSession` is `POST /sessions?profileArn=<arn>&roleArn=<arn>&trustAnchorArn=<arn>`, signed with the
+workload certificate's private key rather than an access key. Point the official credential helper at
+Floci:
+
+```bash
+aws_signing_helper credential-process \
+  --certificate workload.pem \
+  --private-key workload.key \
+  --trust-anchor-arn "$anchor_arn" \
+  --profile-arn "$profile_arn" \
+  --role-arn arn:aws:iam::000000000000:role/workload \
+  --endpoint http://localhost:4566
+```
+
+or wire it into a profile in `~/.aws/config` with `credential_process = aws_signing_helper
+credential-process ...` and the same flags.
+
+- **Signature.** The two algorithms the helper uses for RSA and EC keys are accepted:
+  `AWS4-X509-RSA-SHA256` (PKCS#1 v1.5) and `AWS4-X509-ECDSA-SHA256` (an ASN.1 DER signature), each over
+  the UTF-8 bytes of the SigV4 string to sign, hex encoded. The `Credential` names the certificate's
+  serial number in decimal, `SignedHeaders` must include `host` and `x-amz-x509`, and `X-Amz-Date` must be
+  within 15 minutes of Floci's clock. A header or certificate that cannot be read is a
+  `ValidationException`; a signature that does not verify is an `AccessDeniedException`. The request is
+  verified by Roles Anywhere itself, so it is never refused by `floci.auth.validate-signatures` or by IAM
+  enforcement as an unknown access key.
+- **Resolution.** The trust anchor and the profile are read by their ARNs (resource ARNs, not alias ARNs)
+  in the account those ARNs name, in the region the request is signed for; both must belong to the same
+  account. An unknown ARN is `ResourceNotFoundException`. A disabled trust anchor or profile, a `roleArn`
+  the profile does not list, or a role IAM does not hold is `AccessDeniedException`.
+- **Certificate validation.** For a `CERTIFICATE_BUNDLE` anchor, the certificate must chain to one of the
+  bundle's certificates through the intermediates in `X-Amz-X509-Chain` (PKIX path validation), be within
+  its validity period, not be a CA, and allow `digitalSignature` when it declares a key usage. Every
+  enabled CRL imported against the anchor is checked for its serial number; disabling the CRL lifts the
+  revocation. For a `SELF_SIGNED_REPOSITORY` anchor, the certificate must be byte for byte one of the
+  anchor's certificates and within its validity period. Any failure is `AccessDeniedException`.
+- **Session tags.** The profile's attribute mappings turn the certificate into session tags:
+  `x509Subject/<RDN>` and `x509Issuer/<RDN>` for each mapped RDN (the first value of each), and
+  `x509SAN/Name/DNS` and `x509SAN/Name/URI` for the first DNS and URI subject alternative names. A value
+  longer than 256 characters is left out. The subject's common name is the session's `sourceIdentity`.
+- **Trust policy.** The role's trust policy must allow the principal `rolesanywhere.amazonaws.com`
+  `sts:AssumeRole` and `sts:TagSession`, and `sts:SetSourceIdentity` when the certificate has a common
+  name. Its conditions see `aws:SourceArn` (the trust anchor's ARN), `aws:SourceAccount`, the role's own
+  tags, and each session tag as `aws:PrincipalTag/<key>`, so
+  `"StringEquals": {"aws:PrincipalTag/x509Subject/CN": "workload.example.com"}` pins a role to one
+  certificate subject. The trust policy is evaluated whether or not IAM enforcement is on.
+- **Session.** `durationSeconds` defaults to the profile's and must be from 900 to the profile's
+  `durationSeconds`, and no longer than the role's `MaxSessionDuration`. The session name is the request's
+  `roleSessionName` when the profile has `acceptRoleSessionName`, otherwise the certificate's serial number
+  in decimal; it must satisfy STS's `RoleSessionName` rules. The session is minted as STS mints an
+  `AssumeRole` session, in the role's account, with the profile's `sessionPolicy` as its inline session
+  policy and the certificate's tags as its session tags, so `GetCallerIdentity` on the vended keys reports
+  the assumed-role ARN and IAM enforcement holds them to the role's policies and the session policy.
+  `packedPolicySize` is always 0.
 
 IAM treats Roles Anywhere as any other service: `rolesanywhere` is in the vendored request-resource
 table, so an action is checked against the trust anchor, profile, CRL or subject the call names rather
@@ -102,15 +163,23 @@ a resource ARN matches whether the request names the resource by its UUID, its A
 
 ## Not emulated
 
-- **Credential exchange.** `CreateSession` (`POST /sessions`) is not served yet: no workload can obtain
-  credentials, and no subject is recorded.
+- **ML-DSA.** The helper's `AWS4-X509-MLDSA` signing algorithm is refused with a `ValidationException`
+  naming it; only RSA and EC certificates can call `CreateSession`.
+- **Managed session policies.** A profile's `managedPolicyArns` are stored and echoed but not applied to the
+  sessions it vends, as Floci applies no managed session policy to any session, an STS one included.
+- **Instance properties.** `requireInstanceProperties` is stored and echoed but not enforced; the
+  `instanceProperties` a request sends are recorded on its subject.
 - **AWS Private CA.** Floci does not emulate AWS Private Certificate Authority, so an `AWS_ACM_PCA` trust
-  anchor is refused with a `ValidationException` saying the `acmPcaArn` cannot be resolved. Use a
-  `CERTIFICATE_BUNDLE` source with the CA certificate instead.
+  anchor is refused with a `ValidationException` saying the `acmPcaArn` cannot be resolved, and no
+  certificate issued by ACM PCA can be validated. Use a `CERTIFICATE_BUNDLE` source with the CA
+  certificate instead.
 - **Notifications.** Notification settings are stored and reported, but nothing is ever emitted to
   EventBridge, CloudWatch or the Health Dashboard.
 - **CRL distribution points.** `crlDpRevocationEnabled` is stored and echoed; no distribution point is
-  fetched.
+  fetched. Only CRLs imported with `ImportCrl` revoke a certificate.
+- **Unverified details.** The exact refusal messages, the default attribute mappings, whether a
+  `durationSeconds` above the profile's is refused or shortened, and the session name and source identity
+  rules come from the credential helper's source and the model rather than from a live account.
 
 ## Configuration
 

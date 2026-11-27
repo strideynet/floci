@@ -12,6 +12,7 @@ import io.floci.aws.services.apigateway.ApiGatewayUserRequestController;
 import io.floci.aws.services.appsync.graphql.AppSyncExecutionController;
 import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.iam.RequestBodyReader;
+import io.floci.aws.services.rolesanywhere.RolesAnywhereSessionController;
 import io.floci.aws.services.s3.S3ControlController;
 import io.floci.aws.services.s3.S3Controller;
 import io.quarkus.vertx.http.runtime.CurrentVertxRequest;
@@ -75,9 +76,11 @@ import static io.floci.aws.core.common.auth.SigV4RequestValidator.LEGACY_SECRET_
  * <p>Which requests another verifier owns is decided by the resource the request matched, never by
  * the service the caller's own credential scope names: a request for {@link S3Controller} goes
  * through {@code S3HeaderSignatureFilter}, one for the API Gateway execute controllers through
- * {@code ExecuteApiSigV4Authorizer}, which decides per method whether IAM auth applies at all, and
+ * {@code ExecuteApiSigV4Authorizer}, which decides per method whether IAM auth applies at all,
  * one for {@code AppSyncExecutionController} (GraphQL) through AppSync's {@code IamAuthValidator},
- * which answers in the {@code UnauthorizedException} envelope AppSync clients parse.
+ * which answers in the {@code UnauthorizedException} envelope AppSync clients parse, and one for
+ * {@code RolesAnywhereSessionController} ({@code CreateSession}), which verifies the X.509 signature a certificate
+ * makes there.
  * Everything else is verified here, S3 Control included, whatever service its scope names.
  *
  * <p>As with S3, signature verification is authentication only, and an unsigned request is let
@@ -114,7 +117,8 @@ public class SigV4HeaderSignatureFilter implements ContainerRequestFilter {
     /** Resources whose signatures another verifier owns; see the class comment. */
     private static final Set<Class<?>> VERIFIED_ELSEWHERE = Set.of(S3Controller.class,
             ApiGatewayExecuteController.class, ApiGatewayAwsExecuteController.class,
-            ApiGatewayUserRequestController.class, AppSyncExecutionController.class);
+            ApiGatewayUserRequestController.class, AppSyncExecutionController.class,
+            RolesAnywhereSessionController.class);
 
     /** REST-XML resources the catalog does not list: S3 Control answers in S3's XML. */
     private static final Set<Class<?>> UNCATALOGUED_REST_XML = Set.of(S3ControlController.class);

@@ -36,17 +36,9 @@ public final class SigV4Canonicalization {
         boolean asymmetric = scope.region() == null;
         byte[] signingKey = asymmetric ? null : SigV4RequestValidator.deriveSigningKey(
                 secretKey, scope.date(), scope.region(), scope.service());
-        for (String canonicalUri : canonicalUriCandidates(rawPath)) {
-            String canonicalRequest = method + "\n"
-                    + canonicalUri + "\n"
-                    + canonicalQueryString + "\n"
-                    + canonicalHeaders + "\n"
-                    + signedHeaders + "\n"
-                    + payloadHash;
-            String stringToSign = (asymmetric ? SigV4aSignature.ALGORITHM : ALGORITHM) + "\n"
-                    + amzDate + "\n"
-                    + scope.credentialScope() + "\n"
-                    + Digests.sha256Hex(canonicalRequest.getBytes(StandardCharsets.UTF_8));
+        for (String stringToSign : stringsToSign(method, rawPath, canonicalQueryString, canonicalHeaders,
+                signedHeaders, payloadHash, asymmetric ? SigV4aSignature.ALGORITHM : ALGORITHM, amzDate,
+                scope.credentialScope())) {
             if (asymmetric) {
                 if (SigV4aSignature.verify(secretKey, scope.accessKeyId(), stringToSign, signature)) {
                     return true;
@@ -61,6 +53,33 @@ public final class SigV4Canonicalization {
             }
         }
         return false;
+    }
+
+    /**
+     * The strings to sign a signer could have produced for this request, one per
+     * {@link #canonicalUriCandidates(String) canonical URI candidate}, in that order: {@code algorithm},
+     * {@code amzDate}, the signed {@code credentialScope} and the hex SHA-256 of the canonical request,
+     * one per line. The algorithm word and the scope are the caller's, so a scheme that signs the same
+     * canonical request with another key, such as the X.509 one Roles Anywhere's credential exchange
+     * uses, reads it from here rather than building its own.
+     */
+    static List<String> stringsToSign(String method, String rawPath, String canonicalQueryString,
+                                      String canonicalHeaders, String signedHeaders, String payloadHash,
+                                      String algorithm, String amzDate, String credentialScope) {
+        List<String> candidates = new ArrayList<>(2);
+        for (String canonicalUri : canonicalUriCandidates(rawPath)) {
+            String canonicalRequest = method + "\n"
+                    + canonicalUri + "\n"
+                    + canonicalQueryString + "\n"
+                    + canonicalHeaders + "\n"
+                    + signedHeaders + "\n"
+                    + payloadHash;
+            candidates.add(algorithm + "\n"
+                    + amzDate + "\n"
+                    + credentialScope + "\n"
+                    + Digests.sha256Hex(canonicalRequest.getBytes(StandardCharsets.UTF_8)));
+        }
+        return candidates;
     }
 
     /**

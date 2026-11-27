@@ -191,6 +191,7 @@ services:
     doc: docs/services/rolesanywhere.md
     sources:
       - { path: services/rolesanywhere/RolesAnywhereController.java, mode: rest }
+      - { path: services/rolesanywhere/RolesAnywhereSessionController.java, mode: rest }
   - service: signer
     doc: docs/services/signer.md
     sources:

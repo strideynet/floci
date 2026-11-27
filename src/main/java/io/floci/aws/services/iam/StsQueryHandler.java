@@ -37,7 +37,6 @@ import jakarta.ws.rs.core.UriInfo;
 import org.jboss.logging.Logger;
 
 import java.nio.charset.StandardCharsets;
-import java.security.SecureRandom;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Clock;
 import java.time.Duration;
@@ -51,7 +50,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Query-protocol handler for STS (Security Token Service) actions.
@@ -62,15 +60,12 @@ import java.util.concurrent.ThreadLocalRandom;
 public class StsQueryHandler {
 
     private static final Logger LOG = Logger.getLogger(StsQueryHandler.class);
-    private static final String CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     /** Where the five task policies the guide names for a privileged session live. */
     private static final String ROOT_TASK_POLICY_PATH = "/root-task/";
     /** "the maximum session duration of 900 seconds (15 minutes)", which is also the default here. */
     private static final int MAX_ROOT_SESSION_SECONDS = 900;
     /** "If not specified, the default duration is 300 seconds (5 minutes)." */
     private static final int DEFAULT_TOKEN_SECONDS = 300;
-    /** The session token this emulator has always minted, and the floor a request cannot go under. */
-    private static final int SESSION_TOKEN_LENGTH = 200;
     private static final String STS_AUDIENCE = "sts.amazonaws.com"; // partition-literal: web-identity audience; no source outside the commercial partition (P9)
 
     private final IamService iamService;
@@ -88,10 +83,8 @@ public class StsQueryHandler {
     private final CentralRootAccess centralRootAccess;
     private final WebIdentityTokenIssuer tokenIssuer;
     private final RequestContext requestContext;
+    private final RoleSessionMinter sessionMinter;
     private final Clock clock;
-
-    /** CSPRNG for session secret keys and session tokens; ordinary IDs keep using {@link ThreadLocalRandom}. */
-    private final SecureRandom secureRandom = new SecureRandom();
 
     @Context
     HttpHeaders headers;
@@ -111,10 +104,51 @@ public class StsQueryHandler {
                            DelegationRequestService delegationRequestService,
                            CentralRootAccess centralRootAccess,
                            WebIdentityTokenIssuer tokenIssuer,
-                           RequestContext requestContext) {
+                           RequestContext requestContext,
+                           RoleSessionMinter sessionMinter) {
         this(iamService, accountResolver, regionResolver, config, trustPolicyEvaluator, webIdentityTrustEvaluator,
                 tokenVerifier, oidcIssuerKeys, registeredIssuerKeys, samlProviderService, samlTrustEvaluator,
-                delegationRequestService, centralRootAccess, tokenIssuer, requestContext, Clock.systemUTC());
+                delegationRequestService, centralRootAccess, tokenIssuer, requestContext, sessionMinter,
+                Clock.systemUTC());
+    }
+
+    /** For tests: the session minter is built over the same IAM service and region resolver. */
+    StsQueryHandler(IamService iamService, AccountResolver accountResolver, RegionResolver regionResolver,
+                    EmulatorConfig config, AssumeRolePolicyEvaluator trustPolicyEvaluator,
+                    WebIdentityTrustPolicyEvaluator webIdentityTrustEvaluator,
+                    WebIdentityTokenVerifier tokenVerifier,
+                    OidcIssuerKeyLookup oidcIssuerKeys,
+                    JwtSignatureVerifier registeredIssuerKeys,
+                    SAMLProviderService samlProviderService,
+                    SAMLTrustPolicyEvaluator samlTrustEvaluator,
+                    DelegationRequestService delegationRequestService,
+                    CentralRootAccess centralRootAccess,
+                    WebIdentityTokenIssuer tokenIssuer,
+                    RequestContext requestContext) {
+        this(iamService, accountResolver, regionResolver, config, trustPolicyEvaluator, webIdentityTrustEvaluator,
+                tokenVerifier, oidcIssuerKeys, registeredIssuerKeys, samlProviderService, samlTrustEvaluator,
+                delegationRequestService, centralRootAccess, tokenIssuer, requestContext,
+                new RoleSessionMinter(iamService, regionResolver), Clock.systemUTC());
+    }
+
+    /** For tests: as above, on {@code clock}. */
+    StsQueryHandler(IamService iamService, AccountResolver accountResolver, RegionResolver regionResolver,
+                    EmulatorConfig config, AssumeRolePolicyEvaluator trustPolicyEvaluator,
+                    WebIdentityTrustPolicyEvaluator webIdentityTrustEvaluator,
+                    WebIdentityTokenVerifier tokenVerifier,
+                    OidcIssuerKeyLookup oidcIssuerKeys,
+                    JwtSignatureVerifier registeredIssuerKeys,
+                    SAMLProviderService samlProviderService,
+                    SAMLTrustPolicyEvaluator samlTrustEvaluator,
+                    DelegationRequestService delegationRequestService,
+                    CentralRootAccess centralRootAccess,
+                    WebIdentityTokenIssuer tokenIssuer,
+                    RequestContext requestContext,
+                    Clock clock) {
+        this(iamService, accountResolver, regionResolver, config, trustPolicyEvaluator, webIdentityTrustEvaluator,
+                tokenVerifier, oidcIssuerKeys, registeredIssuerKeys, samlProviderService, samlTrustEvaluator,
+                delegationRequestService, centralRootAccess, tokenIssuer, requestContext,
+                new RoleSessionMinter(iamService, regionResolver), clock);
     }
 
     StsQueryHandler(IamService iamService, AccountResolver accountResolver, RegionResolver regionResolver,
@@ -129,6 +163,7 @@ public class StsQueryHandler {
                     CentralRootAccess centralRootAccess,
                     WebIdentityTokenIssuer tokenIssuer,
                     RequestContext requestContext,
+                    RoleSessionMinter sessionMinter,
                     Clock clock) {
         this.iamService = iamService;
         this.accountResolver = accountResolver;
@@ -145,6 +180,7 @@ public class StsQueryHandler {
         this.centralRootAccess = centralRootAccess;
         this.tokenIssuer = tokenIssuer;
         this.requestContext = requestContext;
+        this.sessionMinter = sessionMinter;
         this.clock = clock;
     }
 
@@ -195,8 +231,8 @@ public class StsQueryHandler {
         String sessionName = getParam(params, "RoleSessionName");
         int durationSeconds = getIntParam(params, "DurationSeconds", 3600);
 
-        String accessKeyId = "ASIA" + randomId(16);
-        String secretKey = randomSecret(40);
+        String accessKeyId = "ASIA" + RoleSessionMinter.randomId(16);
+        String secretKey = sessionMinter.randomSecret(40);
         String sessionToken = sessionToken(params);
         Instant expiration = clock.instant().plusSeconds(durationSeconds);
 
@@ -236,9 +272,9 @@ public class StsQueryHandler {
             return collision;
         }
 
-        String sessionRoleArn = canonicalRoleArn(role, accountId, roleName);
-        String assumedRoleArn = assumedRoleArn(sessionRoleArn, accountId, roleName, sessionName);
-        String assumedRoleId = assumedRoleId(role, sessionName);
+        String sessionRoleArn = sessionMinter.canonicalRoleArn(role, accountId, roleName);
+        String assumedRoleArn = sessionMinter.assumedRoleArn(sessionRoleArn, accountId, roleName, sessionName);
+        String assumedRoleId = RoleSessionMinter.assumedRoleId(role, sessionName);
 
         // Register session so IAM enforcement can resolve the role's policies, RDS/ElastiCache
         // IAM token validation can find the temporary secret key, and account routing can map
@@ -584,14 +620,6 @@ public class StsQueryHandler {
         return null;
     }
 
-    private String canonicalRoleArn(IamRole role, String accountId, String roleName) {
-        if (role.getArn() != null && AwsArnUtils.isArn(role.getArn())) {
-            return role.getArn();
-        }
-        return regionResolver.buildGlobalArn("iam", accountId,
-                "role" + IamService.normalizePath(role.getPath()) + roleName);
-    }
-
     private String callerSessionToken(MultivaluedMap<String, String> params) {
         String token = headers == null ? null : headers.getHeaderString("X-Amz-Security-Token");
         if (token == null && params != null) {
@@ -669,8 +697,8 @@ public class StsQueryHandler {
             return mfa.denial();
         }
         int durationSeconds = longTermTokenDuration(params);
-        String accessKeyId = "ASIA" + randomId(16);
-        String secretKey = randomSecret(40);
+        String accessKeyId = "ASIA" + RoleSessionMinter.randomId(16);
+        String secretKey = sessionMinter.randomSecret(40);
         String sessionToken = sessionToken(params);
         Instant expiration = clock.instant().plusSeconds(durationSeconds);
 
@@ -736,14 +764,14 @@ public class StsQueryHandler {
             return session.refusal();
         }
 
-        String accessKeyId = "ASIA" + randomId(16);
-        String secretKey = randomSecret(40);
+        String accessKeyId = "ASIA" + RoleSessionMinter.randomId(16);
+        String secretKey = sessionMinter.randomSecret(40);
         String sessionToken = sessionToken(params);
         Instant expiration = clock.instant().plusSeconds(durationSeconds);
 
-        String sessionRoleArn = canonicalRoleArn(role, accountId, roleName);
-        String assumedRoleArn = assumedRoleArn(sessionRoleArn, accountId, roleName, sessionName);
-        String assumedRoleId = assumedRoleId(role, sessionName);
+        String sessionRoleArn = sessionMinter.canonicalRoleArn(role, accountId, roleName);
+        String assumedRoleArn = sessionMinter.assumedRoleArn(sessionRoleArn, accountId, roleName, sessionName);
+        String assumedRoleId = RoleSessionMinter.assumedRoleId(role, sessionName);
 
         String provider = verified != null ? verified.issuer()
                 : (providerId != null && !providerId.isBlank() ? providerId : "accounts.google.com");
@@ -931,22 +959,6 @@ public class StsQueryHandler {
         return keys == null ? Map.of() : keys;
     }
 
-    private static String assumedRoleId(IamRole role, String sessionName) {
-        String roleId = (role != null && role.getRoleId() != null) ? role.getRoleId() : ("AROA" + randomId(16));
-        return roleId + ":" + sessionName;
-    }
-
-    /**
-     * A session on a role lives in the role's partition, whatever region AssumeRole is signed
-     * for. Callers pass the stored role's ARN when the role exists, not the RoleArn the request
-     * named, and register the session under the same ARN, so {@link IamService#resolveCallerArn}
-     * always agrees with the ARN returned here.
-     */
-    private String assumedRoleArn(String roleArn, String accountId, String roleName, String sessionName) {
-        return AwsArnUtils.Arn.global(AwsArnUtils.partitionOrDefault(roleArn, regionResolver.getPartition()),
-                "sts", accountId, "assumed-role/" + roleName + "/" + sessionName).toString();
-    }
-
     private Response accessDenied(String roleArn) {
         return accessDenied("sts:AssumeRoleWithWebIdentity", roleArn);
     }
@@ -1041,12 +1053,12 @@ public class StsQueryHandler {
 
         Instant requestedExpiration = clock.instant().plusSeconds(durationSeconds);
         Instant expiration = verified.expiration().isBefore(requestedExpiration) ? verified.expiration() : requestedExpiration;
-        String accessKeyId = "ASIA" + randomId(16);
-        String secretKey = randomSecret(40);
+        String accessKeyId = "ASIA" + RoleSessionMinter.randomId(16);
+        String secretKey = sessionMinter.randomSecret(40);
         String sessionToken = sessionToken(params);
-        String sessionRoleArn = canonicalRoleArn(role, accountId, roleName);
-        String assumedRoleArn = assumedRoleArn(sessionRoleArn, accountId, roleName, sessionName);
-        String assumedRoleId = assumedRoleId(role, sessionName);
+        String sessionRoleArn = sessionMinter.canonicalRoleArn(role, accountId, roleName);
+        String assumedRoleArn = sessionMinter.assumedRoleArn(sessionRoleArn, accountId, roleName, sessionName);
+        String assumedRoleId = RoleSessionMinter.assumedRoleId(role, sessionName);
 
         iamService.registerSession(accessKeyId, secretKey, sessionToken, sessionRoleArn, expiration, null,
                 callerAccountId, sessionName, assumedRoleId);
@@ -1094,8 +1106,8 @@ public class StsQueryHandler {
         String name = getParam(params, "Name");
         int durationSeconds = longTermTokenDuration(params);
 
-        String accessKeyId = "ASIA" + randomId(16);
-        String secretKey = randomSecret(40);
+        String accessKeyId = "ASIA" + RoleSessionMinter.randomId(16);
+        String secretKey = sessionMinter.randomSecret(40);
         String sessionToken = sessionToken(params);
         Instant expiration = clock.instant().plusSeconds(durationSeconds);
         String accountId = regionResolver.getAccountId();
@@ -1151,10 +1163,10 @@ public class StsQueryHandler {
                 regionResolver.getAccountId(), getParam(params, "TradeInToken"));
         DelegationRequest request = redeemed.request();
 
-        String accessKeyId = "ASIA" + randomId(16);
-        String secretKey = randomSecret(40);
+        String accessKeyId = "ASIA" + RoleSessionMinter.randomId(16);
+        String secretKey = sessionMinter.randomSecret(40);
         // The operation models no size to ask for, so the token is the length this mints.
-        String sessionToken = randomSecret(SESSION_TOKEN_LENGTH);
+        String sessionToken = sessionMinter.randomSecret(RoleSessionMinter.SESSION_TOKEN_LENGTH);
         // The session acts in the customer's account as the identity that approved the request,
         // bounded by the rendered permission policy wherever the request carries one and by that
         // identity's own permissions either way. The account is the owner's: a request is visible
@@ -1239,8 +1251,8 @@ public class StsQueryHandler {
 
         int durationSeconds = getIntParam(params, "DurationSeconds", MAX_ROOT_SESSION_SECONDS);
         Instant expiration = clock.instant().plusSeconds(durationSeconds);
-        String accessKeyId = "ASIA" + randomId(16);
-        String secretKey = randomSecret(40);
+        String accessKeyId = "ASIA" + RoleSessionMinter.randomId(16);
+        String secretKey = sessionMinter.randomSecret(40);
         String sessionToken = sessionToken(params);
         // The session is the member account's root user, bounded by the task policy. The origin is
         // the member account too: the privileged task is performed there, not where it was asked for.
@@ -1322,9 +1334,8 @@ public class StsQueryHandler {
     }
 
     private static Response validateMaxSessionDuration(int durationSeconds, IamRole role) {
-        if (durationSeconds > role.getMaxSessionDuration()) {
-            return AwsQueryResponse.error("ValidationError",
-                    "The requested DurationSeconds exceeds the MaxSessionDuration set for this role.",
+        if (RoleSessionMinter.exceedsMaxSessionDuration(durationSeconds, role)) {
+            return AwsQueryResponse.error("ValidationError", RoleSessionMinter.MAX_SESSION_DURATION_MESSAGE,
                     AwsNamespaces.STS, 400);
         }
         return null;
@@ -1646,21 +1657,12 @@ public class StsQueryHandler {
         return DateTimeFormatter.ISO_INSTANT.format(instant.truncatedTo(ChronoUnit.MILLIS));
     }
 
-    private static String randomId(int length) {
-        StringBuilder sb = new StringBuilder(length);
-        String upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-        for (int i = 0; i < length; i++) {
-            sb.append(upper.charAt(ThreadLocalRandom.current().nextInt(upper.length())));
-        }
-        return sb.toString();
-    }
-
     /**
      * The session token for a request, the length {@link #sessionTokenLength} gives it. Every
      * operation that models the member answers it from here, so the floor is written once.
      */
     private String sessionToken(MultivaluedMap<String, String> params) {
-        return randomSecret(sessionTokenLength(params));
+        return sessionMinter.randomSecret(sessionTokenLength(params));
     }
 
     /**
@@ -1670,15 +1672,7 @@ public class StsQueryHandler {
      * 4096 the model declares is answered by the shape rather than read as a size here.
      */
     private int sessionTokenLength(MultivaluedMap<String, String> params) {
-        return Math.max(SESSION_TOKEN_LENGTH,
+        return Math.max(RoleSessionMinter.SESSION_TOKEN_LENGTH,
                 Math.min(getIntParam(params, "MinimumSessionTokenSize", 0), SESSION_TOKEN_LIMIT));
-    }
-
-    private String randomSecret(int length) {
-        StringBuilder sb = new StringBuilder(length);
-        for (int i = 0; i < length; i++) {
-            sb.append(CHARS.charAt(secureRandom.nextInt(CHARS.length())));
-        }
-        return sb.toString();
     }
 }

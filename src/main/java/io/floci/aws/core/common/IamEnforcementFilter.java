@@ -26,6 +26,7 @@ import io.floci.aws.services.iam.ResourcePolicyProviders;
 import io.floci.aws.services.iam.ScpProvider;
 import io.floci.aws.services.iam.model.CallerContext;
 import io.floci.aws.services.iam.model.IamRole;
+import io.floci.aws.services.rolesanywhere.RolesAnywhereSessionController;
 import io.floci.aws.services.s3.S3ObjectActions;
 import io.floci.aws.services.s3.S3ScratchSpace;
 import io.floci.aws.services.s3.S3Service;
@@ -361,6 +362,12 @@ public class IamEnforcementFilter implements ContainerRequestFilter {
     @Override
     public void filter(ContainerRequestContext ctx) {
         if (!config.services().iam().enforcementEnabled()) {
+            return;
+        }
+        if (resourceInfo != null && resourceInfo.getResourceClass() == RolesAnywhereSessionController.class) {
+            // CreateSession serves with its own credentials: an X.509 certificate signs it rather than an access
+            // key, no identity policy governs it, and the controller verifies the signature and the role's trust
+            // policy itself. Read here, its SigV4-shaped header would be an unreadable credential.
             return;
         }
         ProtocolClaim rpcV2Route = operationResolver.rpcV2RouteClaim(ctx, resourceInfo);

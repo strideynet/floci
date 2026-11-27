@@ -17,7 +17,9 @@ import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
 import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.rolesanywhere.model.AttributeMapping;
+import io.floci.aws.services.rolesanywhere.model.CredentialSummary;
 import io.floci.aws.services.rolesanywhere.model.Crl;
+import io.floci.aws.services.rolesanywhere.model.InstanceProperty;
 import io.floci.aws.services.rolesanywhere.model.NotificationSetting;
 import io.floci.aws.services.rolesanywhere.model.Profile;
 import io.floci.aws.services.rolesanywhere.model.Subject;
@@ -31,6 +33,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.CRLException;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateEncodingException;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
@@ -59,8 +62,8 @@ import java.util.regex.Pattern;
  * <p>Every resource is regional and named by a UUID; a request may name a trust anchor, a profile or a CRL by that
  * UUID, by its ARN or by the ARN of its alias. Requests are checked against the constraints of the botocore model
  * and refused with the Smithy validation message SDKs expect. Notification settings are stored and reported but
- * nothing is ever emitted for them. {@code CreateSession}, which vends credentials to a certificate, is not part of
- * this service yet, so no subject is ever written here: the subjects are read-only.
+ * nothing is ever emitted for them. Subjects are read-only here: {@link RolesAnywhereSessionService}, which vends
+ * credentials to a certificate, writes them through {@link #recordSubject}.
  */
 @ApplicationScoped
 public class RolesAnywhereService implements Resettable, StoredResourceArns {
@@ -104,6 +107,8 @@ public class RolesAnywhereService implements Resettable, StoredResourceArns {
     static final int DEFAULT_DURATION_SECONDS = 3600;
     static final int DEFAULT_PAGE_SIZE = 50;
     static final int MAX_TAGS = 200;
+    /** How many credentials and instance-property entries a subject keeps, the oldest dropped first. */
+    static final int MAX_SUBJECT_HISTORY = 20;
     private static final int MAX_CRL_BYTES = 300000;
     private static final int MAX_CERTIFICATE_DATA = 204800;
 
@@ -765,6 +770,99 @@ public class RolesAnywhereService implements Resettable, StoredResourceArns {
         profiles.clear();
         crls.clear();
         subjects.clear();
+    }
+
+    // ------------------------------------------------------- credential exchange
+
+    /**
+     * The trust anchor {@code id} of {@code accountId} in {@code region}, read in that account whatever account the
+     * request resolved to: {@code CreateSession} carries a certificate rather than an access key, so its account is
+     * the one its ARNs name.
+     */
+    Optional<TrustAnchor> trustAnchorInAccount(String accountId, String region, String id) {
+        return AccountAwareStorageBackend.readInAccount(trustAnchors, accountId, storageKey(region, id));
+    }
+
+    /** The profile {@code id} of {@code accountId} in {@code region}, as {@link #trustAnchorInAccount} reads one. */
+    Optional<Profile> profileInAccount(String accountId, String region, String id) {
+        return AccountAwareStorageBackend.readInAccount(profiles, accountId, storageKey(region, id));
+    }
+
+    /** The CRLs of {@code accountId} in {@code region} imported against the trust anchor {@code trustAnchorArn}. */
+    List<Crl> crlsOf(String accountId, String region, String trustAnchorArn) {
+        String regionPrefix = region + "::";
+        List<Crl> result = new ArrayList<>();
+        for (Crl crl : crls.scanForAccount(accountId, key -> key.startsWith(regionPrefix))) {
+            if (trustAnchorArn.equals(crl.getTrustAnchorArn())) {
+                result.add(crl);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Records a credential request by {@code certificate} in {@code accountId} and {@code region}: the subject named by
+     * the certificate's subject DN, created on its first request, gains a credential entry and an instance-property
+     * entry for this one, {@code failed} when the request was refused, each list keeping its
+     * {@link #MAX_SUBJECT_HISTORY} latest entries. Returns the subject's ARN.
+     */
+    synchronized String recordSubject(String accountId, String region, X509Certificate certificate,
+                                      Map<String, String> instanceProperties, boolean failed, Instant seenAt) {
+        String subjectDn = certificate.getSubjectX500Principal().getName();
+        String regionPrefix = region + "::";
+        Subject subject = null;
+        for (Subject candidate : subjects.scanForAccount(accountId, key -> key.startsWith(regionPrefix))) {
+            if (subjectDn.equals(candidate.getX509Subject())) {
+                subject = candidate;
+                break;
+            }
+        }
+        if (subject == null) {
+            String id = UUID.randomUUID().toString();
+            subject = new Subject();
+            subject.setSubjectId(id);
+            subject.setSubjectArn(regionResolver.buildArn(SERVICE, region, accountId, SUBJECT + "/" + id));
+            subject.setX509Subject(subjectDn);
+            subject.setEnabled(true);
+            subject.setCreatedAt(seenAt);
+        }
+        CredentialSummary credential = new CredentialSummary();
+        credential.setSeenAt(seenAt);
+        credential.setSerialNumber(certificate.getSerialNumber().toString());
+        credential.setIssuer(certificate.getIssuerX500Principal().getName());
+        credential.setEnabled(true);
+        credential.setX509CertificateData(pem(certificate));
+        credential.setFailed(failed);
+        subject.getCredentials().add(credential);
+        trimToHistory(subject.getCredentials());
+        InstanceProperty property = new InstanceProperty();
+        property.setSeenAt(seenAt);
+        property.setProperties(instanceProperties);
+        property.setFailed(failed);
+        subject.getInstanceProperties().add(property);
+        trimToHistory(subject.getInstanceProperties());
+        subject.setLastSeenAt(seenAt);
+        subject.setUpdatedAt(seenAt);
+        AccountAwareStorageBackend.putInAccount(subjects, accountId, storageKey(region, subject.getSubjectId()),
+                subject);
+        return subject.getSubjectArn();
+    }
+
+    private static void trimToHistory(List<?> entries) {
+        while (entries.size() > MAX_SUBJECT_HISTORY) {
+            entries.remove(0);
+        }
+    }
+
+    private static String pem(X509Certificate certificate) {
+        try {
+            return "-----BEGIN CERTIFICATE-----\n"
+                    + Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII))
+                            .encodeToString(certificate.getEncoded())
+                    + "\n-----END CERTIFICATE-----\n";
+        } catch (CertificateEncodingException e) {
+            throw new IllegalStateException("A parsed certificate has no encoding", e);
+        }
     }
 
     // --------------------------------------------------------------- resolution

@@ -11,12 +11,15 @@ import jakarta.ws.rs.ext.Provider;
 import java.util.function.Predicate;
 
 /**
- * Rewrites IAM Roles Anywhere control-plane requests to an internal prefix before JAX-RS route matching.
+ * Rewrites IAM Roles Anywhere requests, the control plane's and {@code CreateSession}'s, to an internal prefix before
+ * JAX-RS route matching.
  *
  * <p>Every Roles Anywhere path is a literal first segment, and S3's path-style routes claim any first segment as a
  * bucket, so a request for {@code /trustanchors} would otherwise read as bucket {@code trustanchors}. The rewrite is
  * keyed on the SigV4 credential scope, so a request signed for S3 keeps its path and reaches S3: only a request
- * signed for {@code rolesanywhere} is moved. {@code /sessions}, the credential exchange, is not served yet.
+ * signed for {@code rolesanywhere} is moved. {@code /sessions}, the credential exchange, is signed with an X.509
+ * algorithm rather than {@code AWS4-HMAC-SHA256}, and its credential scope has the same shape, so the same rewrite
+ * reaches it.
  */
 @Provider
 @PreMatching
@@ -32,6 +35,7 @@ public class RolesAnywhereRouteFilter implements ContainerRequestFilter {
             .or(SignedServiceRoute.under("/crl"))
             .or(SignedServiceRoute.under("/subjects"))
             .or(SignedServiceRoute.under("/subject"))
+            .or(SignedServiceRoute.under("/sessions"))
             .or(SignedServiceRoute.under("/TagResource"))
             .or(SignedServiceRoute.under("/UntagResource"))
             .or(SignedServiceRoute.under("/ListTagsForResource"))
