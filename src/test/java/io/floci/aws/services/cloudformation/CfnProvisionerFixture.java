@@ -113,6 +113,7 @@ import io.floci.aws.services.cloudformation.provisioners.RdsCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.RedshiftClusterCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.RedshiftEventSubscriptionCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.RedshiftServerlessCfnProvisioner;
+import io.floci.aws.services.cloudformation.provisioners.RolesAnywhereCfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.Route53CfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.S3CfnProvisioner;
 import io.floci.aws.services.cloudformation.provisioners.S3VectorsCfnProvisioner;
@@ -184,6 +185,7 @@ import io.floci.aws.services.pipes.PipesService;
 import io.floci.aws.services.rds.RdsService;
 import io.floci.aws.services.redshift.RedshiftService;
 import io.floci.aws.services.redshiftserverless.RedshiftServerlessService;
+import io.floci.aws.services.rolesanywhere.RolesAnywhereService;
 import io.floci.aws.services.route53.Route53Service;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.services.s3vectors.S3VectorsService;
@@ -242,6 +244,7 @@ final class CfnProvisionerFixture {
     static final class Builder {
 
         private SignerService signerService;
+        private RolesAnywhereService rolesAnywhereService;
         private S3Service s3Service;
         private S3VectorsService s3VectorsService;
         private SnsService snsService;
@@ -366,6 +369,9 @@ final class CfnProvisionerFixture {
             discovered.add(new CdkMetadataCfnProvisioner());
             if (signerService != null) {
                 discovered.add(new SignerCfnProvisioner(signerService));
+            }
+            if (rolesAnywhereService != null) {
+                discovered.add(new RolesAnywhereCfnProvisioner(rolesAnywhereService));
             }
             if (stepFunctionsService != null) {
                 discovered.add(new StepFunctionsCfnProvisioner(stepFunctionsService, s3Service, objectMapper));
@@ -639,6 +645,11 @@ final class CfnProvisionerFixture {
 
         public Builder signer(SignerService v) {
             this.signerService = v;
+            return this;
+        }
+
+        public Builder rolesAnywhere(RolesAnywhereService v) {
+            this.rolesAnywhereService = v;
             return this;
         }
 

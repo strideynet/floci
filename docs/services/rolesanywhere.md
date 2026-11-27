@@ -181,6 +181,34 @@ a resource ARN matches whether the request names the resource by its UUID, its A
   `durationSeconds` above the profile's is refused or shortened, and the session name and source identity
   rules come from the credential helper's source and the model rather than from a live account.
 
+## CloudFormation
+
+Three resource types are provisioned through this service, so what a stack creates is what the
+Roles Anywhere API serves:
+
+| Type | `Ref` | `Fn::GetAtt` |
+|---|---|---|
+| `AWS::RolesAnywhere::TrustAnchor` | `TrustAnchorId` | `TrustAnchorArn`, `TrustAnchorId` |
+| `AWS::RolesAnywhere::Profile` | `ProfileId` | `ProfileArn`, `ProfileId` |
+| `AWS::RolesAnywhere::CRL` | `CrlId` | `CrlId` |
+
+The template's properties become the API's request members and go through the same operations, so
+they are validated as the API validates them, and `Enabled` left out means the service default,
+`true`. `CrlData` may be the CRL's PEM text or its base64 encoding (of DER or PEM). A profile's
+`AttributeMappings` are put with `PutAttributeMapping` after the profile is created; fields the
+template does not map keep their defaults.
+
+An update changes each resource in place. Every mutable property is written, so one the template
+drops is back at its default (`DurationSeconds` 3600, no managed policies, `CrlDpRevocationEnabled`
+and `AcceptRoleSessionName` false), `Enabled` is flipped through the enable and disable operations,
+and the tags are driven to the template's set. A notification setting the previous template declared
+and this one does not is reset to its default, and an attribute mapping field it no longer maps is
+removed. A `SessionPolicy` the template drops stays, as `UpdateProfile` cannot clear one. Changing a
+profile's `RequireInstanceProperties`, which the registry marks create-only, replaces the profile, and
+a CRL whose `TrustAnchorArn` changes is replaced too, as `UpdateCrl` cannot move a CRL to another
+trust anchor. A failed stack update puts each resource back as it was. Deleting the stack deletes the
+three; a CRL whose trust anchor was deleted first is already gone and counts as deleted.
+
 ## Configuration
 
 | Variable | Default | Description |

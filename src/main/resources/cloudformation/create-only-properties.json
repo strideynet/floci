@@ -967,6 +967,11 @@
     "WorkgroupName",
     "NamespaceName"
   ],
+  "AWS::RolesAnywhere::CRL": [],
+  "AWS::RolesAnywhere::Profile": [
+    "RequireInstanceProperties"
+  ],
+  "AWS::RolesAnywhere::TrustAnchor": [],
   "AWS::Route53::HealthCheck": [
     "HealthCheckConfig/Type",
     "HealthCheckConfig/MeasureLatency",

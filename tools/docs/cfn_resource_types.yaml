@@ -18,6 +18,7 @@ order:
   - AWS::DynamoDB
   - AWS::Lambda
   - AWS::Signer
+  - AWS::RolesAnywhere
   - AWS::IAM
   - AWS::Organizations
   - AWS::SSM
@@ -111,6 +112,7 @@ type_order:
     [Cluster, ClusterParameterGroup, ClusterSubnetGroup, ClusterSecurityGroup, EventSubscription]
   AWS::RedshiftServerless:
     [Namespace, Workgroup]
+  AWS::RolesAnywhere: [TrustAnchor, Profile, CRL]
   AWS::EC2:
     [VPC, Subnet, SecurityGroup, SecurityGroupIngress, SecurityGroupEgress, InternetGateway,
      RouteTable, SubnetRouteTableAssociation, Route, NatGateway, EIP, Instance, LaunchTemplate,
@@ -182,6 +184,7 @@ service_labels:
   AWS::RDS: RDS
   AWS::Redshift: Redshift
   AWS::RedshiftServerless: Redshift Serverless
+  AWS::RolesAnywhere: IAM Roles Anywhere
   AWS::Route53: Route 53
   AWS::S3: S3
   AWS::S3Vectors: S3 Vectors
